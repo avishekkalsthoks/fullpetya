@@ -5,7 +5,7 @@ An assistive vision device optimized for Raspberry Pi Zero 2W (512MB RAM) with *
 ## Highlights
 
 - Works **offline** for all modes using lightweight local models
-- Uses **OpenRouter API** (nvidia/nemotron model) for detailed scene description
+- Uses **OpenRouter API** (free vision model, set with `OPENROUTER_MODEL`) for detailed scene description
 - Uses **Azure Computer Vision** for OCR and Object Search
 - Stronger face detection via OpenCV DNN + local LBPH recognition
 - Offline OCR using Tesseract

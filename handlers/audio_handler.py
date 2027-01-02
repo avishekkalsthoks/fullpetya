@@ -3,10 +3,14 @@ Audio Handler for Smart Vision Guide
 Optimized for Raspberry Pi Zero 2W with Bluetooth audio support and minimal overhead.
 """
 
+import io
+import math
+import struct
 import subprocess
 import shutil
 import os
 import time
+import wave
 
 
 class AudioHandler:
@@ -34,6 +38,8 @@ class AudioHandler:
         self.use_bluetooth = use_bluetooth
         self.rate = rate
         self.voice = voice
+        self._cue_wav = None
+        self._cue_process = None
         self.backend = self._resolve_backend(self.backend)
         self._test_audio_system()
         if self.use_bluetooth:
@@ -193,6 +199,48 @@ class AudioHandler:
         message = announcements.get(mode, f'{mode} mode.')
         self.say(message)
     
+    def cue(self):
+        """
+        Play a short beep without waiting for it to finish.
+
+        Used instead of spoken "please wait" phrases, which delayed the work
+        they were announcing.
+        """
+        if self._cue_process is not None and self._cue_process.poll() is None:
+            return  # Previous beep is still playing
+        try:
+            if self._cue_wav is None:
+                self._cue_wav = self._build_cue_wav()
+            self._cue_process = subprocess.Popen(
+                ['aplay', '-q', '-'],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            # Small enough to fit in the pipe buffer, so this does not block
+            self._cue_process.stdin.write(self._cue_wav)
+            self._cue_process.stdin.close()
+        except Exception as e:
+            print(f"Cue error: {e}")
+
+    @staticmethod
+    def _build_cue_wav(freq=880, seconds=0.15, lead_silence=0.1, sample_rate=16000):
+        """Build the beep as WAV bytes. Leading silence stops Bluetooth clipping it."""
+        count = int(sample_rate * seconds)
+        fade = sample_rate // 100  # 10ms fade in/out to avoid clicks
+        frames = bytearray(2 * int(sample_rate * lead_silence))
+        for i in range(count):
+            level = min(1.0, i / fade, (count - i) / fade)
+            frames += struct.pack(
+                '<h', int(9000 * level * math.sin(2 * math.pi * freq * i / sample_rate)))
+        buffer = io.BytesIO()
+        with wave.open(buffer, 'wb') as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(sample_rate)
+            wav.writeframes(bytes(frames))
+        return buffer.getvalue()
+
     def play_beep(self, beep_type='start'):
         """
         Play a simple beep sound for feedback.

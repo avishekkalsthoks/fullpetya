@@ -19,8 +19,12 @@ AZURE_FOUNDRY_MODEL = os.getenv('AZURE_FOUNDRY_MODEL', 'gpt-4o').strip()
 # OpenRouter API Configuration (for scene description)
 # Get your API key from https://openrouter.ai/keys
 OPENROUTER_API_KEY = os.getenv('OPENROUTER_API_KEY', '').strip()
-OPENROUTER_MODEL = 'nvidia/nemotron-nano-12b-v2-vl:free'
-OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions'
+# Free models get retired, so keep this changeable from .env.
+# Current list: https://openrouter.ai/models?q=free (pick one that accepts images)
+OPENROUTER_MODEL = os.getenv('OPENROUTER_MODEL', 'google/gemma-4-26b-a4b-it:free').strip()
+OPENROUTER_API_URL = os.getenv(
+    'OPENROUTER_API_URL', 'https://openrouter.ai/api/v1/chat/completions'
+).strip()
 
 # ===============================================
 # Local / Offline Vision Configuration
@@ -124,7 +128,7 @@ CAPTURE_MAX_FILES = int(os.getenv('CAPTURE_MAX_FILES', '200'))
 # ===============================================
 
 TTS_BACKEND = os.getenv('TTS_BACKEND', 'auto')
-TTS_RATE = int(os.getenv('TTS_RATE', '120'))
+TTS_RATE = int(os.getenv('TTS_RATE', '190'))
 TTS_VOICE = os.getenv('TTS_VOICE', 'en-us+f3')
 USE_BLUETOOTH_AUDIO = os.getenv('USE_BLUETOOTH_AUDIO', 'true').lower() == 'true'
 

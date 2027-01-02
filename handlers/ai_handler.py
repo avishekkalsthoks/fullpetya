@@ -1,6 +1,6 @@
 """
 AI Handler for Smart Vision Guide.
-Uses OpenRouter API (nvidia/nemotron-nano-12b-v2-vl:free) for scene description and Azure Computer Vision for OCR/Search.
+Uses OpenRouter API (model set by OPENROUTER_MODEL) for scene description and Azure Computer Vision for OCR/Search.
 Optimized for Raspberry Pi Zero 2W with retry logic, reduced payload, and fast fallbacks.
 """
 
@@ -8,6 +8,9 @@ import io
 import time
 import re
 import base64
+import socket
+import threading
+from urllib.parse import urlsplit
 import requests
 from PIL import Image
 from config import (
@@ -17,6 +20,10 @@ from config import (
     ENABLE_PREPROCESSING, RETRY_ATTEMPTS, RETRY_DELAY,
     VI_PRIORITY_ITEMS, VI_PRIORITY_ALL
 )
+
+# How long to stay offline after the service reports a usage limit (seconds)
+SHORT_LIMIT_PAUSE = 60        # "requests per minute" style limits
+LONG_LIMIT_PAUSE = 15 * 60    # daily limits, used-up quota or credit
 
 # System prompt for OpenRouter scene description (blind assistance)
 SCENE_DESCRIPTION_PROMPT = """You are an assistive AI helping a blind person understand their surroundings and walk safely.
@@ -180,10 +187,10 @@ def interpret_azure_objects(objects_json, image_width, image_height, max_sentenc
 
 
 class AzureAPIError(RuntimeError):
-    def __init__(self, message, retryable=False, quota=False, auth=False):
+    def __init__(self, message, retryable=False, pause_seconds=0, auth=False):
         super().__init__(message)
         self.retryable = retryable
-        self.quota = quota
+        self.pause_seconds = pause_seconds
         self.auth = auth
 
 
@@ -226,14 +233,15 @@ class AzureAIHandler:
         self.retry_attempts = retry_attempts
         self.retry_delay = retry_delay
         self.last_successful_response = None
-        self.quota_exhausted = False
+        self._paused_until = {}  # service name -> time.monotonic() when it may be used again
 
         # Keep online requests bounded while allowing a longer fallback window.
         max_budget = float(REQUEST_TIMEOUT)
         self.total_budget = min(max_budget, 15.0)  # Increased for OpenAI
         self.request_timeout = min(max_budget, 12.0)  # Increased for OpenAI
-        self.timeout_tuple = (self.request_timeout, self.request_timeout)
+        self.connect_timeout = 4.0  # A dead network should fail fast
         self.read_poll_interval = 0.35
+        self.min_attempt_time = 3.0  # Do not start a retry with less time than this
 
         self.session = requests.Session()
 
@@ -241,9 +249,44 @@ class AzureAIHandler:
         return f"{self.vision_endpoint}{path}"
 
     def _timeout_tuple(self, timeout_seconds=None):
-        if not timeout_seconds:
-            return self.timeout_tuple
-        return (timeout_seconds, timeout_seconds)
+        return (self.connect_timeout, timeout_seconds or self.request_timeout)
+
+    @staticmethod
+    def _service_for(mode):
+        return "openrouter" if mode == 'describe' else "vision"
+
+    def is_rate_limited(self, mode):
+        """True while the service behind this mode is paused after a usage limit."""
+        return time.monotonic() < self._paused_until.get(self._service_for(mode), 0)
+
+    def _can_reach(self, url):
+        """
+        Check that the server accepts connections, so a dead network fails in seconds.
+        Runs in a thread because a stalled DNS lookup ignores socket timeouts.
+        """
+        parts = urlsplit(url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        reachable = threading.Event()
+
+        def probe():
+            try:
+                socket.create_connection((parts.hostname, port), timeout=self.connect_timeout).close()
+                reachable.set()
+            except Exception as e:
+                print(f"Cannot reach {parts.hostname}: {e}")
+
+        thread = threading.Thread(target=probe, daemon=True)
+        thread.start()
+        thread.join(self.connect_timeout)
+        return reachable.is_set()
+
+    def _wait_for_retry(self, attempt, deadline):
+        """Sleep before the next attempt. Returns False if there is no point retrying."""
+        time_left = deadline - time.monotonic() - self.retry_delay
+        if attempt >= self.retry_attempts or time_left < self.min_attempt_time:
+            return False
+        time.sleep(self.retry_delay)
+        return True
 
     def _prepare_image(self, image_bytes):
         """
@@ -311,10 +354,18 @@ class AzureAIHandler:
 
         if status == 429:
             if any(k in msg_lower for k in ["quota", "credit", "billing", "exceed"]):
+                long_limit = any(k in msg_lower for k in [
+                    "quota", "credit", "billing", "per-day", "per day", "daily"])
+                pause = LONG_LIMIT_PAUSE if long_limit else SHORT_LIMIT_PAUSE
+                try:
+                    # The service may say exactly how long to wait
+                    pause = min(max(1.0, float(response.headers["Retry-After"])), LONG_LIMIT_PAUSE)
+                except (KeyError, ValueError):
+                    pass
                 raise AzureAPIError(
-                    "Online quota is exhausted. Please update your Azure plan or key.",
+                    f"Online usage limit reached: {msg}",
                     retryable=False,
-                    quota=True
+                    pause_seconds=pause
                 )
             raise AzureAPIError(
                 "Online service is busy. Please try again.",
@@ -324,7 +375,7 @@ class AzureAIHandler:
         if status >= 500:
             raise AzureAPIError("Online service error. Please try again.", retryable=True)
 
-        raise AzureAPIError("Online request failed.", retryable=False)
+        raise AzureAPIError(f"Online request failed ({status}): {msg}", retryable=False)
 
     def _describe_with_openrouter(self, image_bytes, timeout_seconds=None):
         """Use OpenRouter API to describe the scene."""
@@ -385,13 +436,11 @@ Rules:
             "reasoning": {"enabled": False}  # Explicitly disable reasoning mode
         }
 
-        timeout = timeout_seconds or self.request_timeout
-
         response = self.session.post(
             self.openrouter_url,
             headers=headers,
             json=payload,
-            timeout=(timeout, timeout)
+            timeout=self._timeout_tuple(timeout_seconds)
         )
         
         print(f"📡 OpenRouter API status: {response.status_code}")
@@ -776,13 +825,27 @@ Rules:
         Returns:
             Human-readable analysis result
         """
-        if self.quota_exhausted:
-            msg = "Online quota is exhausted. Please update your Azure plan or key."
+        if self.is_rate_limited(mode):
+            msg = "Online usage limit reached. Please try again later."
+            return (False, msg) if return_status else msg
+
+        service = self._service_for(mode)
+        if service == "openrouter":
+            service_ready, service_url = self.openrouter_available, OPENROUTER_API_URL
+        else:
+            service_ready, service_url = self.vision_available, AZURE_VISION_ENDPOINT
+        if service_ready and not self._can_reach(service_url):
+            msg = "I couldn't connect to the online analysis service."
             return (False, msg) if return_status else msg
 
         processed_bytes, width, _height = self._prepare_image(image_bytes)
 
+        # All attempts together must fit in total_budget
+        deadline = time.monotonic() + self.total_budget
+
         for attempt in range(self.retry_attempts + 1):
+            time_left = max(0.5, deadline - time.monotonic())
+            timeout = min(self.request_timeout, time_left)
             try:
                 if progress_callback and attempt > 0:
                     progress_callback(f"Retry attempt {attempt}")
@@ -793,7 +856,7 @@ Rules:
                         msg = "OpenRouter is not configured for scene description."
                         return (False, msg) if return_status else msg
                     
-                    formatted = self._describe_with_openrouter(processed_bytes)
+                    formatted = self._describe_with_openrouter(processed_bytes, timeout_seconds=timeout)
                     formatted = self._shorten(formatted, 300)
 
                 elif mode == 'ocr':
@@ -802,7 +865,7 @@ Rules:
                         msg = "Azure Computer Vision is not configured for text reading."
                         return (False, msg) if return_status else msg
                     
-                    raw = self._read_text(processed_bytes)
+                    raw = self._read_text(processed_bytes, budget_seconds=time_left, timeout_seconds=timeout)
                     formatted = self._format_ocr(raw)
 
                 elif mode == 'search':
@@ -811,7 +874,7 @@ Rules:
                         msg = "Azure Computer Vision is not configured for object search."
                         return (False, msg) if return_status else msg
                     
-                    raw = self._analyze_objects(processed_bytes)
+                    raw = self._analyze_objects(processed_bytes, timeout_seconds=timeout)
                     formatted = self._format_search(raw, width, _height, query=query)
 
                 else:
@@ -821,31 +884,28 @@ Rules:
                 return (True, formatted) if return_status else formatted
 
             except AzureAPIError as e:
-                if e.quota:
-                    self.quota_exhausted = True
-                if e.retryable and attempt < self.retry_attempts:
-                    time.sleep(self.retry_delay)
+                if e.pause_seconds:
+                    self._paused_until[service] = time.monotonic() + e.pause_seconds
+                    print(f"{service} paused for {e.pause_seconds:.0f}s: {e}")
+                if e.retryable and self._wait_for_retry(attempt, deadline):
                     continue
                 msg = str(e)
                 return (False, msg) if return_status else msg
 
             except requests.exceptions.Timeout:
-                if attempt < self.retry_attempts:
-                    time.sleep(self.retry_delay)
-                    continue
+                # Already waited long enough: go offline rather than wait again
                 msg = "The online analysis timed out. Please try again."
                 return (False, msg) if return_status else msg
 
             except requests.exceptions.ConnectionError:
-                if attempt < self.retry_attempts:
-                    time.sleep(self.retry_delay)
+                if self._wait_for_retry(attempt, deadline):
                     continue
                 msg = "I couldn't connect to the online analysis service."
                 return (False, msg) if return_status else msg
 
-            except Exception:
-                if attempt < self.retry_attempts:
-                    time.sleep(self.retry_delay)
+            except Exception as e:
+                print(f"Online analysis error: {e}")
+                if self._wait_for_retry(attempt, deadline):
                     continue
                 msg = "Sorry, I couldn't analyze the image right now."
                 return (False, msg) if return_status else msg

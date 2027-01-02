@@ -27,6 +27,7 @@ import sys
 import traceback
 import os
 import gc  # Garbage collection for memory optimization
+from contextlib import contextmanager
 from config import (
     BUTTON_MODE_PIN, BUTTON_SELECT_PIN,
     CAMERA_WIDTH, CAMERA_HEIGHT,
@@ -59,6 +60,9 @@ except Exception:
     GPIO = None
     GPIO_AVAILABLE = False
     print("⚠️  Warning: RPi.GPIO not available. Running in simulation mode.")
+
+
+WAIT_BEEP_INTERVAL = 2.5  # Seconds between "still working" beeps
 
 
 class SmartVision:
@@ -335,6 +339,21 @@ class SmartVision:
                            kwargs={'mode': self.selected_mode}, 
                            daemon=True).start()
 
+    @contextmanager
+    def _waiting_beeps(self):
+        """Beep every few seconds so the user knows the device is still working."""
+        done = threading.Event()
+
+        def beep_until_done():
+            while not done.wait(WAIT_BEEP_INTERVAL):
+                self.audio.cue()
+
+        threading.Thread(target=beep_until_done, daemon=True).start()
+        try:
+            yield
+        finally:
+            done.set()
+
     def _run_analysis(self, mode='describe', query=None):
         """
         Run analysis based on the selected mode with watchdog timer.
@@ -360,8 +379,8 @@ class SmartVision:
                 self.audio.say("Face recognition is not configured.")
                 return
             
-            # Capture image with progress feedback
-            self.audio.say("Capturing image.")
+            # Beep to confirm the press, then take the photo straight away
+            self.audio.cue()
             start_time = time.time()
             
             try:
@@ -426,11 +445,10 @@ class SmartVision:
             self.audio.say("Face recognition is not available.")
             return
         
-        self.audio.say("Looking for faces. Please wait.")
-        
         try:
             # Use local face recognition (no API calls)
-            result = self.face.recognize_from_bytes(image_bytes)
+            with self._waiting_beeps():
+                result = self.face.recognize_from_bytes(image_bytes)
             if self._analysis_cancel[analysis_id].is_set():
                 return
             self.audio.say(result)
@@ -453,41 +471,42 @@ class SmartVision:
         use_online = (
             self.ai is not None 
             and not LOCAL_VISION_ONLY 
-            and not getattr(self.ai, "quota_exhausted", False)
         )
+        fell_back = False  # True when offline is used because online did not work
         
         # If LOCAL_VISION_ONLY is explicitly set, skip online entirely
         if LOCAL_VISION_ONLY:
             print("📴 LOCAL_VISION_ONLY is enabled, using offline mode.")
             use_online = False
         
-        if use_online:
-            self.audio.say("Analyzing online. Please wait.")
+        if use_online and self.ai.is_rate_limited(mode):
+            print("⚠️  Online usage limit reached, using offline for now.")
+            use_online = False
+            fell_back = True
 
+        if use_online:
             def progress_callback(message):
                 print(f"Progress: {message}")
 
             try:
-                success, result = self.ai.analyze_image(
-                    image_bytes,
-                    mode=mode,
-                    query=query_for_ai,
-                    progress_callback=progress_callback,
-                    return_status=True
-                )
+                with self._waiting_beeps():
+                    success, result = self.ai.analyze_image(
+                        image_bytes,
+                        mode=mode,
+                        query=query_for_ai,
+                        progress_callback=progress_callback,
+                        return_status=True
+                    )
                 if success:
                     if analysis_id is not None and self._analysis_cancel[analysis_id].is_set():
                         return
                     print(f"✓ {mode.upper()} result: {result}")
                     self.audio.say(result)
                     return
-                print("⚠️  Online analysis failed, falling back to offline.")
-                self.audio.say("Online failed. Switching to offline.")
+                print(f"⚠️  Online analysis failed, falling back to offline: {result}")
             except Exception as e:
                 print(f"⚠️  Online analysis error: {e}")
-                self.audio.say("Online error. Switching to offline.")
-        elif self.ai is not None and getattr(self.ai, "quota_exhausted", False):
-            self.audio.say("Online quota exhausted. Using offline.")
+            fell_back = True
 
         # Offline fallback
         if not self.local_vision:
@@ -497,21 +516,21 @@ class SmartVision:
         if analysis_id is not None and self._analysis_cancel[analysis_id].is_set():
             return
         
-        # Only announce offline if we're starting directly in offline mode
-        # (not if we already announced we're switching from online)
-        if LOCAL_VISION_ONLY:
-            self.audio.say("Analyzing offline. Please wait.")
-        
-        if mode == 'describe':
-            result = self.local_vision.describe_scene(image_bytes)
-        elif mode == 'ocr':
-            result = self.local_vision.ocr_text(image_bytes)
-        elif mode == 'search':
-            if not query:
-                query = SEARCH_DEFAULT_QUERY
-            result = self.local_vision.search_object(image_bytes, query)
-        else:
-            result = "Unsupported mode."
+        with self._waiting_beeps():
+            if mode == 'describe':
+                result = self.local_vision.describe_scene(image_bytes)
+            elif mode == 'ocr':
+                result = self.local_vision.ocr_text(image_bytes)
+            elif mode == 'search':
+                if not query:
+                    query = SEARCH_DEFAULT_QUERY
+                result = self.local_vision.search_object(image_bytes, query)
+            else:
+                result = "Unsupported mode."
+
+        # Say it in the answer itself, so switching to offline costs no extra wait
+        if fell_back:
+            result = f"Offline. {result}"
 
         if analysis_id is not None and self._analysis_cancel[analysis_id].is_set():
             return
@@ -530,12 +549,6 @@ class SmartVision:
         """
         # Directly search for VI-priority items without voice input
         query = SEARCH_DEFAULT_QUERY
-        
-        if query.strip().lower() in ("auto", ""):
-            self.audio.say("Scanning for important items.")
-        else:
-            self.audio.say(f"Searching for {query}.")
-
         print(f"🔍 Search query: {query}")
         return query
 
